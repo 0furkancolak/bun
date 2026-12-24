@@ -231,7 +231,7 @@ describe.concurrent("the file of a stack frame", () => {
       await spawned([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", "../program"], at.app, bunEnv),
     );
     const traced = await spawned([join(at.app, "../program"), "trace"], "/", bunEnv);
-    expect(traced.stdout).toMatch(/traced\n\s+at \.\/main\.ts:\d+:\d+/);
+    expect(traced.stderr).toMatch(/Trace: traced\n\s+at \.\/main\.ts:\d+:\d+/);
     const thrown = await spawned([join(at.app, "../program"), "throw"], "/", bunEnv);
     expect(thrown.exitCode).toBe(1);
     expect(thrown.stderr).toContain("RangeError: thrown in typed.ts");

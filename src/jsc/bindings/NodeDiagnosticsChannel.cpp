@@ -95,7 +95,7 @@ static DiagnosticsHook hookOfLevel(MessageLevel level)
 
 // Five methods publish. The others that are heard call one of the five:
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/console/constructor.js#L409-L560
-bool publishConsoleCall(Zig::GlobalObject* globalObject, MessageType& type, MessageLevel level, const Inspector::ScriptArguments& arguments, MarkedArgumentBuffer& printed, size_t printedLimit)
+bool publishConsoleCall(Zig::GlobalObject* globalObject, MessageType& type, MessageLevel& level, const Inspector::ScriptArguments& arguments, MarkedArgumentBuffer& printed, size_t printedLimit)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -170,6 +170,9 @@ bool publishConsoleCall(Zig::GlobalObject* globalObject, MessageType& type, Mess
     // A subscriber took everything away: the line stays.
     if (printed.isEmpty() && (count || !method.isNull()))
         printed.append(jsEmptyString(vm));
+    // The replacement is printed as `console.error()`, which is what `console.trace()` calls in Node.
+    if (type == MessageType::Trace)
+        level = publishedLevel;
     type = publishedType;
     return true;
 }

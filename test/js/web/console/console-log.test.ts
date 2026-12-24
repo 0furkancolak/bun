@@ -242,6 +242,63 @@ it("console.groupCollapsed starts a group, as console.group does", async () => {
   });
 });
 
+it("console.trace writes a label, the message and the stack to stderr", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `function traced(...args) {
+         console.trace(...args);
+       }
+       traced();
+       traced("text");
+       traced("%s is %d", "x", 5, "rest");
+       traced({ a: 1 });
+       traced(undefined);
+       console.group("Group");
+       traced();
+       traced("in group");
+       traced("%s", "in group", 2);
+       console.groupEnd();
+       console.log("after");`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({
+    stdout: stdout.replaceAll("\r\n", "\n"),
+    // Each stack becomes the name of its first frame.
+    stderr: stderr.replaceAll("\r\n", "\n").replace(/^ +at (\w+) .*\n(?: +at .*\n)*/gm, "at $1\n"),
+    exitCode,
+  }).toEqual({
+    stdout: "Group\nafter\n",
+    stderr: [
+      "Trace",
+      "at traced",
+      "Trace: text",
+      "at traced",
+      "Trace: x is 5 rest",
+      "at traced",
+      "Trace: {",
+      "  a: 1,",
+      "}",
+      "at traced",
+      "Trace: undefined",
+      "at traced",
+      "  Trace",
+      "at traced",
+      "  Trace: in group",
+      "at traced",
+      "  Trace: in group 2",
+      "at traced",
+      "",
+    ].join("\n"),
+    exitCode: 0,
+  });
+});
+
 it("console.log with SharedArrayBuffer", () => {
   // console.log(x) === Bun.inspect(x) + "\n" written to stdout.
   expect(Bun.inspect(new ArrayBuffer(0))).toBe("ArrayBuffer(0) []");

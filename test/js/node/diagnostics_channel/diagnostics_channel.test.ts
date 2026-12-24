@@ -894,9 +894,9 @@ describe.concurrent("console.*", () => {
           console.timeEnd();
           console.trace();
         `,
-        { stderr: "default: changed 1\n\n" },
+        { stderr: "default: changed 1\n\ntrace\n" },
       ),
-    ).toEqual(["trace"]);
+    ).toEqual([""]);
   });
 
   test.each(["timeLog('default', error)", "assert(false, error)"])(

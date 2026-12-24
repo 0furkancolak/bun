@@ -406,14 +406,23 @@ pub fn message_with_type_and_level(
     global: &JSGlobalObject,
     vals: &[JSValue],
 ) {
-    if let Err(err) = print_message(message_type, level, stream_for(level), global, vals) {
+    if let Err(err) = print_message(
+        message_type,
+        level,
+        stream_for(message_type, level),
+        global,
+        vals,
+    ) {
         leave_pending(global, err);
     }
 }
 
-fn stream_for(level: MessageLevel) -> Destination {
-    match level {
-        MessageLevel::Warning | MessageLevel::Error => Destination::Stderr,
+fn stream_for(message_type: MessageType, level: MessageLevel) -> Destination {
+    match (message_type, level) {
+        // JSC sends `console.trace()` at the level of `console.log()`.
+        (MessageType::Trace, _) | (_, MessageLevel::Warning | MessageLevel::Error) => {
+            Destination::Stderr
+        }
         _ => Destination::Stdout,
     }
 }
@@ -422,7 +431,7 @@ fn stream_for(level: MessageLevel) -> Destination {
 /// so no `Formatter` is made and no option is looked up: what `format2` writes for a lone
 /// string is the indent of the open groups, its characters and a line break.
 fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -> JsResult<()> {
-    let stream = stream_for(level);
+    let stream = stream_for(MessageType::Log, level);
     let _stream_lock = ConsoleStreamLock::acquire(stream);
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
     let console = vm_console(global);
@@ -599,6 +608,15 @@ fn print_message(
                     print_options.enable_colors = colors;
                 }
             }
+        }
+    }
+
+    if message_type == MessageType::Trace {
+        if print_length > 0 {
+            print_options.label = "Trace: ";
+        } else {
+            let _ = formatter::write_indent_n(u32::from(default_indent), writer);
+            let _ = writer.write_all(b"Trace\n");
         }
     }
 
@@ -1130,6 +1148,8 @@ pub struct FormatOptions {
     pub single_line: bool,
     pub default_indent: u16,
     pub error_display_level: ErrorDisplayLevel,
+    /// Printed between the indent and the first value.
+    pub label: &'static str,
 }
 
 impl Default for FormatOptions {
@@ -1144,6 +1164,7 @@ impl Default for FormatOptions {
             single_line: false,
             default_indent: 0,
             error_display_level: ErrorDisplayLevel::Full,
+            label: "",
         }
     }
 }
@@ -1289,6 +1310,7 @@ pub fn format2(
         if fmt.write_indent(writer).is_err() {
             return Ok(());
         }
+        let _ = writer.write_all(options.label.as_bytes());
 
         if matches!(tag.tag, TagPayload::String) {
             if options.enable_colors {
@@ -1352,6 +1374,7 @@ pub fn format2(
     if fmt.write_indent(writer).is_err() {
         return Ok(());
     }
+    let _ = writer.write_all(options.label.as_bytes());
 
     let mut any = false;
     if options.enable_colors {
