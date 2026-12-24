@@ -5457,6 +5457,20 @@ impl VirtualMachine {
         self.run_error_handler(value, None);
     }
 
+    /// 3× PathBuffer ≈ 288 KB — empirically enough for the
+    /// `remap_zig_exception` → `transpile_source_code` chain on the
+    /// 16K-deep Error test (`bun-inspect.test.ts`).
+    const ERROR_PRINT_EXTRA_HEADROOM: usize = if cfg!(windows) {
+        bun_paths::MAX_PATH_BYTES * 3
+    } else {
+        0
+    };
+
+    /// Covers the frames between the check for a member of an AggregateError
+    /// and the one in `print_error_instance_js`, so that the first one fails
+    /// first and prints `[Error ...]`.
+    const AGGREGATE_MEMBER_EXTRA_HEADROOM: usize = Self::ERROR_PRINT_EXTRA_HEADROOM + 32 * 1024;
+
     pub fn print_errorlike_object(
         &self,
         value: JSValue,
@@ -5467,9 +5481,6 @@ impl VirtualMachine {
         allow_ansi_color: bool,
         allow_side_effects: bool,
     ) {
-        // Note: the post-print stack/exception_list block is handled at the
-        // tail instead of via a drop guard (the body has no early-`?` returns
-        // once the AggregateError branch is taken).
         let global_ref = self.global();
 
         let errors = if value.is_aggregate_error(global_ref) {
@@ -5483,19 +5494,22 @@ impl VirtualMachine {
         } else {
             None
         };
+        // The build errors that Bun wraps in an AggregateError print in place of it.
+        if !errors.is_some_and(|errors| Self::is_list_of_build_errors(errors, global_ref)) {
+            self.print_errorlike_object_itself(
+                value,
+                exception,
+                exception_list.as_deref_mut(),
+                formatter,
+                writer,
+                allow_ansi_color,
+                allow_side_effects,
+            );
+        }
+
         if let Some(errors) = errors {
-            let members_past_cap =
-                formatter.depth.saturating_add(1) > formatter.error_chain_max_depth();
-            if members_past_cap {
-                self.print_error_from_maybe_private_data(
-                    value,
-                    exception_list.as_deref_mut(),
-                    formatter,
-                    writer,
-                    allow_ansi_color,
-                    allow_side_effects,
-                );
-            }
+            // A member that is this AggregateError prints `[Circular]`.
+            let newly_visited = formatter.visited_insert(value);
             // Note: `JSValue::for_each` takes a C-ABI fn
             // pointer + ctx, so thread the captures through a struct.
             struct AggCtx<'c, 'a> {
@@ -5504,7 +5518,6 @@ impl VirtualMachine {
                 exception_list: Option<&'c mut ExceptionList>,
                 allow_ansi_color: bool,
                 allow_side_effects: bool,
-                printed_member: bool,
             }
             extern "C" fn agg_iter(
                 _vm: *mut crate::VM,
@@ -5517,7 +5530,6 @@ impl VirtualMachine {
                 let mut deeper = SetForScope::new(&mut *ctx.formatter, |f| &mut f.depth, depth);
                 let formatter = &mut *deeper;
                 let writer = &mut *ctx.writer;
-                ctx.printed_member = true;
                 if next_value.is_cell()
                     && next_value.js_type() == crate::JSType::ErrorInstance
                     && formatter.visited_contains(next_value)
@@ -5532,7 +5544,9 @@ impl VirtualMachine {
                         )
                     };
                 } else if formatter.depth > formatter.error_chain_max_depth()
-                    || !formatter.stack_check.is_safe_to_recurse()
+                    || !formatter.stack_check.is_safe_to_recurse_with_extra(
+                        VirtualMachine::AGGREGATE_MEMBER_EXTRA_HEADROOM,
+                    )
                 {
                     let _ = if ctx.allow_ansi_color {
                         writer.write_all(
@@ -5561,17 +5575,52 @@ impl VirtualMachine {
                 exception_list: exception_list.as_deref_mut(),
                 allow_ansi_color,
                 allow_side_effects,
-                printed_member: false,
             };
             if errors.for_each(global_ref, &mut ctx, agg_iter).is_err() {
                 global_ref.clear_exception();
             }
-            if ctx.printed_member || members_past_cap {
-                return;
+            if newly_visited {
+                formatter.visited_remove(value);
             }
-            // `errors` is empty or not iterable: print the AggregateError itself.
         }
+    }
 
+    /// Whether `errors` is a non-empty array of `BuildMessage`s and `ResolveMessage`s.
+    fn is_list_of_build_errors(errors: JSValue, global: &JSGlobalObject) -> bool {
+        if !errors.is_array() {
+            return false;
+        }
+        let len = errors.get_length(global).unwrap_or_else(|_| {
+            global.clear_exception();
+            0
+        });
+        len > 0
+            && (0..len).all(|i| match errors.get_direct_index(global, i as u32) {
+                Ok(member) => {
+                    member.is_cell()
+                        && member.js_type() == jsc::JSType::DOMWrapper
+                        && (member.as_class_ref::<crate::BuildMessage>().is_some()
+                            || member.as_class_ref::<crate::ResolveMessage>().is_some())
+                }
+                Err(_) => {
+                    global.clear_exception();
+                    false
+                }
+            })
+    }
+
+    /// Prints `value` without the members of an AggregateError.
+    fn print_errorlike_object_itself(
+        &self,
+        value: JSValue,
+        exception: Option<&Exception>,
+        mut exception_list: Option<&mut ExceptionList>,
+        formatter: &mut crate::console_object::Formatter,
+        writer: &mut dyn bun_io::Write,
+        allow_ansi_color: bool,
+        allow_side_effects: bool,
+    ) {
+        let global_ref = self.global();
         let was_internal = self.print_error_from_maybe_private_data(
             value,
             exception_list.as_deref_mut(),
@@ -6139,17 +6188,9 @@ impl VirtualMachine {
         // to cover the transpiler's nested path buffers — same parity-level
         // protection the Object path gets from C++ `forEachProperty`'s
         // `vm.isSafeToRecurse()`.
-        let extra_headroom: usize = if cfg!(windows) {
-            // 3× PathBuffer ≈ 288 KB — empirically enough for the
-            // `remap_zig_exception` → `transpile_source_code` chain on the
-            // 16K-deep Error test (`bun-inspect.test.ts`).
-            bun_paths::MAX_PATH_BYTES * 3
-        } else {
-            0
-        };
         if !formatter
             .stack_check
-            .is_safe_to_recurse_with_extra(extra_headroom)
+            .is_safe_to_recurse_with_extra(Self::ERROR_PRINT_EXTRA_HEADROOM)
         {
             formatter.failed = true;
             if formatter.can_throw_stack_overflow {

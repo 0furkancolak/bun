@@ -494,13 +494,13 @@ describe("source map remapping of the printed stack", () => {
   });
 });
 
-// The printer replaces an AggregateError with the members of its `errors`
-// property. When there is nothing to walk it has to print the AggregateError
-// itself. A deleted `errors` used to crash the process (the empty value was
+// The printer prints an AggregateError, then the members of its `errors`
+// property. When there is nothing to walk it still has to print the
+// AggregateError. A deleted `errors` used to crash the process (the empty value was
 // passed to the iteration, which read it as a cell at address 0), an accessor
 // was passed to it as well, the other shapes printed nothing, and a
 // non-iterable `errors` made console.error throw.
-describe.concurrent("AggregateError whose errors cannot be walked", () => {
+describe.concurrent("AggregateError", () => {
   async function run(cmd, files) {
     using dir = tempDir("inspect-aggregate-error", files ?? {});
     await using proc = Bun.spawn({
@@ -561,20 +561,60 @@ describe.concurrent("AggregateError whose errors cannot be walked", () => {
        console.error(e);
        console.log("after");`,
     ]);
-    expect(stderr).toContain("error: from the getter");
-    expect(stderr).not.toContain(header);
+    expect(printed(stderr)).toEqual([header, "error: from the getter"]);
     expect(stdout).toBe("after\n");
     expect(exitCode).toBe(0);
   });
 
-  test("members are still printed in place of the AggregateError", async () => {
+  // The first line of each error, and the markers that stand for one.
+  const printed = output => output.match(/^(?:\w*[eE]rror: .*|\[(?:Circular|Error \.\.\.)\])$/gm);
+
+  // https://github.com/oven-sh/bun/issues/21528
+  test("uncaught: prints itself, then its members", async () => {
     const { stderr, exitCode } = await run([
       "-e",
       'throw new AggregateError([new Error("first member"), new TypeError("second member")], "outer message");',
     ]);
-    expect(stderr).toContain("error: first member");
-    expect(stderr).toContain("TypeError: second member");
-    expect(stderr).not.toContain(header);
+    expect(printed(stderr)).toEqual([header, "error: first member", "TypeError: second member"]);
+    expect(stderr.match(/^ +at .*\[eval\]:1:\d+/gm)).toHaveLength(3);
+    expect(exitCode).toBe(1);
+  });
+
+  test("prints its properties and its cause before its members", () => {
+    const error = new AggregateError([new Error("member")], "outer message", { cause: new Error("why") });
+    error.code = "E_OUTER";
+    const output = Bun.inspect(error);
+    expect(printed(output)).toEqual([header, "error: why", "error: member"]);
+    expect(output).toContain('code: "E_OUTER"');
+  });
+
+  test("nested: each one prints itself", () => {
+    const inner = new AggregateError([new Error("member")], "inner message");
+    expect(printed(Bun.inspect(new AggregateError([inner], "outer message")))).toEqual([
+      header,
+      "AggregateError: inner message",
+      "error: member",
+    ]);
+  });
+
+  test("a member that is the AggregateError itself", () => {
+    const error = new AggregateError([], "outer message");
+    error.errors.push(error, new Error("member"));
+    expect(printed(Bun.inspect(error))).toEqual([header, "[Circular]", "error: member"]);
+  });
+
+  test("build errors are printed in place of the AggregateError", async () => {
+    const { stdout, stderr, exitCode } = await run(["main.ts"], {
+      "broken.ts": "let x = ;\nlet y = ;\n",
+      "main.ts": `
+        const { success, logs } = await Bun.build({ entrypoints: ["./broken.ts"], throw: false });
+        console.log(success, logs.length);
+        throw new AggregateError(logs, "outer message");
+      `,
+    });
+    expect(stderr).toContain("broken.ts:1:9");
+    expect(stderr).not.toContain("AggregateError");
+    expect(stdout).toStartWith("false ");
     expect(exitCode).toBe(1);
   });
 
